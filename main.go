@@ -5,17 +5,16 @@ import (
 	"akeyless-gateway-migrator/migrator/internal/services"
 	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/gojek/heimdall/httpclient"
 	"github.com/spf13/cobra"
 )
 
@@ -80,36 +79,66 @@ var kubernetesCmd = &cobra.Command{
 	},
 }
 
-func validateGatewayURL(gatewayURL string) error {
-	url := gatewayURL + "/health"
-
-	// Create a custom HTTP client with InsecureSkipVerify set to true
-	httpRequestClient := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+func newSecureHTTPClient() *http.Client {
+	return &http.Client{
 		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func validateSecureGatewayURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid gateway URL: %w", err)
+	}
+	if parsed.Host == "" {
+		return errors.New("gateway URL must include a host")
+	}
+	if parsed.Scheme != "https" {
+		return fmt.Errorf("gateway URL must use https (got %q)", parsed.Scheme)
+	}
+	return nil
+}
+
+func redactSecret(val string) string {
+	if val == "" {
+		return "<empty>"
+	}
+	return "<redacted>"
+}
+
+func validateGatewayURL(gatewayURL string) error {
+	if err := validateSecureGatewayURL(gatewayURL); err != nil {
+		fmt.Println("Invalid gateway URL:", err)
+		return err
+	}
+	healthURL := strings.TrimRight(gatewayURL, "/") + "/health"
+
+	httpRequestClient := newSecureHTTPClient()
+
+	req, err := http.NewRequest(http.MethodGet, healthURL, nil)
+	if err != nil {
+		fmt.Println("Unable to build gateway health request:", err)
+		return err
 	}
 
-	// Create an http.Request instance
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
-
-	// Call the `Do` method, which has a similar interface to the `http.Do` method
-	_, err := httpRequestClient.Do(req)
+	resp, err := httpRequestClient.Do(req)
 	if err != nil {
 		fmt.Println("Unable to connect to gateway URL:", gatewayURL, err)
 		return err
 	}
+	defer resp.Body.Close()
 
 	return nil
 }
 
 func run(akeylessSourceToken string, akeylessDestinationToken string, sourceGatewayConfigURL string, destinationGatewayConfigURL string, filterConfigFilePath string) {
 	if debugFlag {
-		// output all the argument values
-		fmt.Println("akeylessSourceToken:", akeylessSourceToken)
+		fmt.Println("akeylessSourceToken:", redactSecret(akeylessSourceToken))
 		fmt.Println("sourceGatewayConfigURL:", sourceGatewayConfigURL)
-		fmt.Println("akeylessDestinationToken:", akeylessDestinationToken)
+		fmt.Println("akeylessDestinationToken:", redactSecret(akeylessDestinationToken))
 		fmt.Println("destinationGatewayConfigURL:", destinationGatewayConfigURL)
 		fmt.Println("filterConfigFilePath:", filterConfigFilePath)
 	}
@@ -130,12 +159,16 @@ func run(akeylessSourceToken string, akeylessDestinationToken string, sourceGate
 
 	if akeylessSourceToken != "" {
 		fmt.Println("Validating source token")
-		runValidateToken(akeylessSourceToken, sourceGatewayConfigURL)
+		if err := runValidateToken(akeylessSourceToken, sourceGatewayConfigURL); err != nil {
+			return
+		}
 	}
 
 	if akeylessDestinationToken != "" {
 		fmt.Println("Validating destination token")
-		runValidateToken(akeylessDestinationToken, destinationGatewayConfigURL)
+		if err := runValidateToken(akeylessDestinationToken, destinationGatewayConfigURL); err != nil {
+			return
+		}
 	}
 
 	k8sAuthConfigs := lookupK8sAuthConfigs(akeylessSourceToken, sourceGatewayConfigURL)
@@ -179,8 +212,8 @@ func run(akeylessSourceToken string, akeylessDestinationToken string, sourceGate
 
 // Check that each of the tokens are valid
 func runValidateToken(akeylessToken string, gatewayConfigURL string) error {
-	akeylessService := factories.BuildAkeylessService(sourceGatewayConfigURL)
-	validateToken, err := akeylessService.ValidateToken(context.Background(), akeylessSourceToken)
+	akeylessService := factories.BuildAkeylessService(gatewayConfigURL)
+	validateToken, err := akeylessService.ValidateToken(context.Background(), akeylessToken)
 	if err != nil {
 		fmt.Println("Unable to validate token at URL:", gatewayConfigURL, err)
 		return err
@@ -202,29 +235,45 @@ func runValidateToken(akeylessToken string, gatewayConfigURL string) error {
 }
 
 func lookupK8sAuthConfigs(sourceToken string, sourceGatewayConfigURL string) KubeAuthConfigs {
-	url := sourceGatewayConfigURL + "/config/k8s-auths"
+	if err := validateSecureGatewayURL(sourceGatewayConfigURL); err != nil {
+		fmt.Println("Invalid source gateway URL:", err)
+		return generateEmptyK8sAuthConfigs()
+	}
+	targetURL := strings.TrimRight(sourceGatewayConfigURL, "/") + "/config/k8s-auths"
 
 	var k8sAuthConfigs KubeAuthConfigs
 
-	httpRequestClient := httpclient.NewClient(httpclient.WithHTTPTimeout(timeout))
+	httpRequestClient := newSecureHTTPClient()
 
-	// Create an http.Request instance
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+	if err != nil {
+		fmt.Println("Unable to build k8s auth configs request:", err)
+		return generateEmptyK8sAuthConfigs()
+	}
 
 	bearerToken := "Bearer " + sourceToken
 	req.Header.Add("Authorization", bearerToken)
-	// Call the `Do` method, which has a similar interface to the `http.Do` method
 	res, err := httpRequestClient.Do(req)
 	if err != nil {
 		fmt.Println("Unable to get k8s auth configs:", sourceGatewayConfigURL, err)
 		return generateEmptyK8sAuthConfigs()
 	}
+	defer res.Body.Close()
 
-	body, err := ioutil.ReadAll(res.Body)
+	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
+		fmt.Printf("Unexpected status %d fetching k8s auth configs from %s\n", res.StatusCode, sourceGatewayConfigURL)
+		return generateEmptyK8sAuthConfigs()
+	}
 
-	err2 := json.Unmarshal(body, &k8sAuthConfigs)
-	if err2 != nil {
-		fmt.Println(err)
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		fmt.Println("Unable to read k8s auth configs response:", err)
+		return generateEmptyK8sAuthConfigs()
+	}
+
+	if err := json.Unmarshal(body, &k8sAuthConfigs); err != nil {
+		fmt.Println("Unable to parse k8s auth configs response:", err)
+		return generateEmptyK8sAuthConfigs()
 	}
 
 	return k8sAuthConfigs
